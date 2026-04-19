@@ -142,26 +142,32 @@
   }
 
   // -------- Kite physics --------
-  // Reel (the hand) position — lerped toward pointer
-  const reel = { x: 0, y: 0, tx: 0, ty: 0, px: 0, py: 0, vx: 0, vy: 0, active: false };
+  // Reel = fixed anchor at bottom of screen (the "person on the ground").
+  // The cursor/touch directly steers the kite — drag where you want it to go.
+  const reel = { x: 0, y: 0 };
+  // Steering target — where the user is pulling the kite toward
+  const steer = { x: 0, y: 0, active: false };
   // Kite state
   const kite = {
     x: 0, y: 0, vx: 0, vy: 0,
     angle: 0, angVel: 0,
     mass: 1.0,
-    lineLen: 160,   // target rest length
+    lineLen: 220,   // soft rest length of string
     minLine: 90,
-    maxLine: 320
+    maxLine: 360
   };
 
   function initKite() {
-    reel.x = reel.tx = reel.px = W/2;
-    reel.y = reel.ty = reel.py = H * 0.82;
-    kite.x = reel.x + 10;
+    reel.x = W/2;
+    reel.y = H * 0.88;
+    kite.x = reel.x;
     kite.y = reel.y - kite.lineLen;
     kite.vx = 0; kite.vy = 0;
     kite.angle = 0; kite.angVel = 0;
-    kite.lineLen = 160;
+    kite.lineLen = 220;
+    steer.x = kite.x;
+    steer.y = kite.y;
+    steer.active = false;
   }
 
   // -------- Game state --------
@@ -171,12 +177,14 @@
     tNow: 0,
     duration: 60, // seconds
     path: [],     // [{x,y}]  kite path in screen coords
-    reelPath: [], // sparse reel path
+    reelPath: [], // sparse user-input (steer) path; kept name for share-format compat
     tricks: [],   // [{name, t}]
     lastSampleT: 0
   };
 
   // -------- Input --------
+  // The cursor (or touch) is the kite's steering target. Mouse hover steers on
+  // desktop too, so the kite responds to where you point — no click required.
   function ptFromEvent(ev) {
     const rect = canvas.getBoundingClientRect();
     const t = ev.touches ? ev.touches[0] : ev;
@@ -186,23 +194,18 @@
     ev.preventDefault();
     if (state.mode !== 'flying' && state.mode !== 'replay') return;
     const p = ptFromEvent(ev);
-    reel.active = true;
-    reel.tx = p.x; reel.ty = p.y;
+    steer.active = true;
+    steer.x = p.x; steer.y = p.y;
   }
   function onMove(ev) {
-    if (!reel.active) {
-      // hover / desktop-idle: still accept mouse moves for reel target
-      if (ev.type === 'mousemove' && state.mode === 'flying') {
-        const p = ptFromEvent(ev);
-        reel.tx = p.x; reel.ty = p.y;
-      }
-      return;
-    }
-    ev.preventDefault();
+    if (state.mode !== 'flying') return;
+    if (!steer.active && ev.type !== 'mousemove') return;
     const p = ptFromEvent(ev);
-    reel.tx = p.x; reel.ty = p.y;
+    steer.x = p.x; steer.y = p.y;
+    if (ev.type !== 'mousemove') ev.preventDefault();
+    if (ev.type === 'mousemove') steer.active = true;
   }
-  function onUp() { reel.active = false; }
+  function onUp() { /* keep last steer target so kite drifts toward it */ }
 
   canvas.addEventListener('mousedown', onDown);
   canvas.addEventListener('mousemove', onMove);
@@ -288,7 +291,7 @@
     loop.progress += d;
 
     // Loop completion thresholds
-    const threshold = 2 * Math.PI * 0.92;
+    const threshold = 2 * Math.PI * 0.82;
     if (loop.progress >= threshold) {
       // CCW loop (in screen coords, +y down, so positive d = CCW-on-paper / CW-on-screen)
       // We'll call this a cobra.
@@ -371,61 +374,79 @@
   }
 
   function tick(dt) {
-    // Reel tracking — lerp hand toward pointer (gives it weight)
-    reel.px = reel.x; reel.py = reel.y;
-    reel.x += (reel.tx - reel.x) * Math.min(1, dt * 14);
-    reel.y += (reel.ty - reel.y) * Math.min(1, dt * 14);
-    reel.vx = (reel.x - reel.px) / Math.max(dt, 1e-6);
-    reel.vy = (reel.y - reel.py) / Math.max(dt, 1e-6);
-
-    // Adjust line length by reel speed magnitude — quick tugs reel in, slow lets out
-    const reelSpeed = Math.hypot(reel.vx, reel.vy);
-    // Let out line slowly by default; reel in when the user flicks quickly
-    const letOut = 22 * dt;        // px/s
-    const reelIn = Math.min(reelSpeed, 800) * dt * 0.35;
-    kite.lineLen += letOut - reelIn;
-    // Vertical drag upward also lengthens a bit (letting out)
-    if (reel.vy < -20) kite.lineLen += -reel.vy * dt * 0.15;
-    kite.lineLen = Math.max(kite.minLine, Math.min(kite.maxLine, kite.lineLen));
+    // Reel is fixed (the person on the ground). Just snap to bottom-center on
+    // resize — no reel input.
+    reel.x = W/2;
+    reel.y = H * 0.88;
 
     // Wind force on kite
     const w = windAt(kite.x, kite.y, state.tNow);
 
-    // Thermal / lift — kite has an airfoil, so net upward bias when wind is present
-    const lift = 0.9 + Math.abs(w.x) * 0.25;
+    // Thermal / lift — kite has an airfoil, lift scales with wind so dead air
+    // doesn't yank the kite around.
+    const windMag = Math.hypot(w.x, w.y);
+    const lift = 0.5 + windMag * 0.6;
 
-    // Apply forces
-    const WIND_SCALE = 110; // px/s^2 ish
+    // Apply wind + lift forces
+    const WIND_SCALE = 90; // px/s^2 ish
     kite.vx += w.x * WIND_SCALE * dt / kite.mass;
-    kite.vy += (w.y * WIND_SCALE - lift * 38) * dt / kite.mass;
+    kite.vy += (w.y * WIND_SCALE - lift * 32) * dt / kite.mass;
+
+    // Steering force — pull the kite toward the cursor/touch target. This is
+    // the user's primary control. Direct & responsive but with enough
+    // smoothing that the kite still feels like it has weight. Force scales
+    // with distance up to a saturation cap so the kite has a sensible top
+    // speed (the cursor feels like a target, not a teleport pad).
+    const sdx = steer.x - kite.x;
+    const sdy = steer.y - kite.y;
+    const sdist = Math.hypot(sdx, sdy);
+    if (sdist > 1) {
+      // saturates around fmag=140 (px/s^2). Tuned so a long-distance pull
+      // settles at ~8 px/frame (~480 px/s) given the drag below.
+      const fmag = Math.min(sdist * 1.4, 140);
+      kite.vx += (sdx / sdist) * fmag * dt;
+      kite.vy += (sdy / sdist) * fmag * dt;
+    }
 
     // Air drag
-    const drag = 0.78;
+    const drag = 0.86;
     kite.vx *= Math.pow(drag, dt * 60);
     kite.vy *= Math.pow(drag, dt * 60);
 
     // Integrate
-    kite.x += kite.vx;
-    kite.y += kite.vy;
+    kite.x += kite.vx * dt * 60;
+    kite.y += kite.vy * dt * 60;
 
-    // String constraint — distance from reel must equal lineLen (inextensible string, rigid)
+    // String — soft spring. Beyond rest length the string pulls back; below
+    // rest length it doesn't push. Eliminates the jittery hard-constraint snap.
     const dx = kite.x - reel.x;
     const dy = kite.y - reel.y;
     const dist = Math.hypot(dx, dy) || 0.0001;
     const nx = dx / dist, ny = dy / dist;
-    // Force exactly onto circle
-    const over = dist - kite.lineLen;
-    if (over > 0 || dist > 0) {
-      kite.x -= nx * over;
-      kite.y -= ny * over;
-      // Remove radial component of velocity (so it only moves tangentially + carries reel motion)
+    const stretch = dist - kite.lineLen;
+    if (stretch > 0) {
+      // Spring pulls kite back toward reel
+      const k = 24; // spring stiffness
+      const f = stretch * k;
+      kite.vx -= nx * f * dt / kite.mass;
+      kite.vy -= ny * f * dt / kite.mass;
+      // Damp radial velocity a touch so it doesn't oscillate forever
       const vr = kite.vx * nx + kite.vy * ny;
-      kite.vx -= vr * nx;
-      kite.vy -= vr * ny;
-      // Also inherit reel velocity along the radial axis (string pulls kite with hand)
-      const reelVr = reel.vx * nx + reel.vy * ny;
-      kite.vx += reelVr * nx * 0.9;
-      kite.vy += reelVr * ny * 0.9;
+      if (vr > 0) {
+        kite.vx -= nx * vr * 0.12;
+        kite.vy -= ny * vr * 0.12;
+      }
+    }
+    // Hard cap to absolutely prevent runaway
+    if (dist > kite.maxLine) {
+      const overCap = dist - kite.maxLine;
+      kite.x -= nx * overCap;
+      kite.y -= ny * overCap;
+      const vr = kite.vx * nx + kite.vy * ny;
+      if (vr > 0) {
+        kite.vx -= vr * nx * 0.5;
+        kite.vy -= vr * ny * 0.5;
+      }
     }
 
     // Keep kite above the ground
@@ -435,19 +456,21 @@
       kite.vx *= 0.6;
     }
 
-    // Kite angle: along +string direction (kite noses away from reel, tilted by horizontal velocity)
-    const targetAngle = Math.atan2(-ny, -nx) + Math.PI/2 + kite.vx * 0.02;
+    // Kite angle: nose points along the string away from reel, tilted by horizontal velocity
+    const targetAngle = Math.atan2(-ny, -nx) + Math.PI/2 + kite.vx * 0.025;
     let da = targetAngle - kite.angle;
     while (da > Math.PI) da -= 2*Math.PI;
     while (da < -Math.PI) da += 2*Math.PI;
     kite.angle += da * Math.min(1, dt * 10);
 
-    // Sample path (for card + tricks) at ~20hz
+    // Sample path (for card + tricks) at ~20hz. reelPath now records the
+    // user's steering input, which is what drives a replay.
     if (state.tNow - state.lastSampleT > 0.05) {
       state.path.push({ x: kite.x, y: kite.y });
       if (state.path.length > 1400) state.path.shift();
-      if (state.reelPath.length === 0 || Math.hypot(reel.x - state.reelPath.at(-1).x, reel.y - state.reelPath.at(-1).y) > 18) {
-        state.reelPath.push({ x: reel.x, y: reel.y });
+      const last = state.reelPath.length ? state.reelPath[state.reelPath.length-1] : null;
+      if (!last || Math.hypot(steer.x - last.x, steer.y - last.y) > 18) {
+        state.reelPath.push({ x: steer.x, y: steer.y });
         if (state.reelPath.length > 200) state.reelPath.shift();
       }
       state.lastSampleT = state.tNow;
@@ -547,7 +570,7 @@
     ctx.stroke();
     ctx.restore();
 
-    // Reel (hand) — small ink tick
+    // Reel (hand on the ground) — small ink tick at fixed bottom-center
     ctx.save();
     ctx.fillStyle = 'rgba(26,31,41,0.85)';
     ctx.beginPath();
@@ -559,6 +582,23 @@
     ctx.arc(reel.x, reel.y, 10, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
+
+    // Steer reticle — faint ring at cursor target so user understands they're
+    // steering the kite. Hidden if cursor is right on the kite.
+    if (steer.active && state.mode === 'flying') {
+      const sd = Math.hypot(steer.x - kite.x, steer.y - kite.y);
+      if (sd > 18) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(201,79,58,0.55)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.arc(steer.x, steer.y, 8, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+    }
 
     // Kite body — ink diamond with cross brace and tail
     ctx.save();
@@ -631,6 +671,11 @@
     state.lastSampleT = 0;
     tailPts.length = 0;
     initKite();
+    // Park the steer target up where the kite already is, so the kite
+    // doesn't get yanked anywhere until the user actually inputs.
+    steer.x = kite.x;
+    steer.y = kite.y;
+    steer.active = false;
     document.getElementById('prestart').style.display = 'none';
     document.getElementById('flight-log').style.display = 'none';
     document.getElementById('timer').textContent = state.duration;
@@ -666,7 +711,7 @@
   let replayDur = 60;
   let replayT0 = 0;
 
-  // Replay drives the reel target based on time along reel path
+  // Replay drives the steer target along the recorded user-input path.
   function replayTick() {
     if (!replayReel || !replayReel.length) return;
     const t = state.tNow;
@@ -676,8 +721,9 @@
     const i1 = Math.min(replayReel.length - 1, i0 + 1);
     const u = idx - i0;
     const p0 = replayReel[i0], p1 = replayReel[i1];
-    reel.tx = p0.x * (1-u) + p1.x * u;
-    reel.ty = p0.y * (1-u) + p1.y * u;
+    steer.x = p0.x * (1-u) + p1.x * u;
+    steer.y = p0.y * (1-u) + p1.y * u;
+    steer.active = true;
   }
   // Hook replayTick into tick loop
   const originalTick = tick;
